@@ -1,0 +1,81 @@
+; ---------------------------------------------------------------------------
+; DHT11 humidity + temperature sensor reader.
+;
+; Based on the PIO program from https://github.com/vmilea/pico_dht
+; Copyright (c) 2021 Valentin Milea <valentin.milea@gmail.com>,
+; SPDX-License-Identifier: MIT
+;
+; A DHT11 is not a 1-Wire bus: the master only produces a start signal, and the
+; sensor then clocks out 40 bits at a pace of its own choosing. There is nothing
+; here to drive from the CPU a slot at a time, so the whole exchange runs in the
+; state machine:
+;
+;   1. hold the line low for the start signal (Y counts it down),
+;   2. release it and pick up the edges of the sensor's response,
+;   3. for each of the 40 bits, time the high pulse that follows the sensor's low
+;      phase: longer than the threshold = 1, shorter = 0,
+;   4. leave the payload in the RX FIFO as five bytes, MSB first.
+;
+; Preconditions, all set up by dht11_start_measurement() in dht11.c:
+;   PINDIRS is 1 and the pin latch is 0, so the line starts driven low.
+;   Y       holds the start signal length, in loop iterations.
+;   OSR     holds the long-pulse threshold, in loop iterations. The bit loop
+;           copies it with `mov y, osr`, which does not consume it, so one pull
+;           lasts for all 40 bits.
+;
+; The clock is 1 MHz (one iteration of the start loop is 1 us, of the pulse loop
+; 2 us, as the defines below say), which is fine: the sensor distinguishes 0 from
+; 1 with a 26 us versus a 70 us pulse.
+;
+; The waits for the sensor's edges are unbounded. A sensor that is not there
+; leaves the line high through the pull-up, so the state machine sits in
+; loop_until_start_signal_done's successor forever; that is harmless (the line is
+; released) and dht11.c notices through its own timeout and reinitialises the
+; state machine for the next attempt.
+; ---------------------------------------------------------------------------
+
+.program dht11
+
+; Loop iterations per microsecond, used by the C side to convert microseconds
+; into counter values. `jmp y--` costs one cycle, the pulse loop's two `jmp`s
+; cost two.
+.define public start_signal_clocks_per_loop      1
+.define public pulse_measurement_clocks_per_loop 2
+
+loop_until_start_signal_done:
+    jmp y-- loop_until_start_signal_done    ; hold the line low ...
+    set pindirs, 0                          ; ... then let go, the sensor takes over
+
+    ; Note: the datasheet allows up to 0.1 us after a direction change before the
+    ; pin is read, which one state machine step at 1 MHz already covers.
+
+loop_until_start_lo:
+    jmp pin loop_until_start_lo             ; wait for the response: line goes low
+
+loop_until_start_hi:
+    jmp pin loop_until_bit_lo               ; then high, which ends the response
+    jmp loop_until_start_hi
+
+    ; one bit: the sensor pulls low for ~50 us, then releases for 26 us (0) or
+    ; 70 us (1)
+loop_until_bit_lo:
+    jmp pin loop_until_bit_lo
+
+loop_until_bit_hi:
+    jmp pin pulse_loop_init                 ; rising edge: start timing the high pulse
+    jmp loop_until_bit_hi
+
+pulse_loop_init:
+    mov y, osr                              ; reload the threshold (does not consume it)
+pulse_loop:
+    jmp pin pulse_tick                      ; line went low -> short pulse
+    jmp short_pulse_detected
+pulse_tick:
+    jmp y-- pulse_loop                      ; ran out of counter while still high ...
+    set x, 1                                ; ... so this is a 1
+    in x, 1                                 ; shift it in (autopush every 8 bits)
+    jmp loop_until_bit_lo
+
+short_pulse_detected:
+    in null, 1                              ; a 0
+    jmp loop_until_bit_hi

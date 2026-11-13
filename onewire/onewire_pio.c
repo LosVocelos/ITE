@@ -18,19 +18,35 @@
 #define SLOT_SAMPLE(us) (((uint32_t)(us) & 0x00FFu) << 12)
 #define SLOT_HOLD(us)   (((uint32_t)(us) & 0x0FFFu) << 20)
 
-// Slot timings in microseconds, from the DS18B20 datasheet.
+// Slot timings in microseconds, from the DS18B20 datasheet. These are not quite
+// what comes out of the pin, because every delay in onewire.pio is a `jmp x--`
+// loop that runs counter + 1 times and the direction flips cost a cycle each:
+//
+//   held low    t_low + 2 us
+//   sampled at  t_low + t_sample + 6 us after the falling edge
+//   whole slot  t_low + t_sample + t_hold + 12 us  (read) / t_low + t_hold + 9 us (write)
+//
+// With the numbers below that gives: reset low 482 us, presence pulse read 74 us
+// after the line is released (allowed window 60..240 us), reset slot 972 us;
+// write-1 low 8 us in a 79 us slot; write-0 low 62 us in a 79 us slot; read slot
+// 72 us with the sample 13 us after the falling edge.
 #define T_RESET_LOW    480
-#define T_RESET_SAMPLE 70   // presence pulse appears 60..240 us after release
+#define T_RESET_SAMPLE 70
 #define T_RESET_HOLD   410
 
-#define T_WRITE1_LOW   6
+#define T_WRITE1_LOW   6    // spec: at most 15 us
 #define T_WRITE1_HOLD  64
-#define T_WRITE0_LOW   60
+#define T_WRITE0_LOW   60   // spec: at least 60 us, the +2 above is the margin
 #define T_WRITE0_HOLD  10
 
+// tRDV: the slave guarantees its data only until 15 us after the falling edge,
+// and the sample lands at t_low + t_sample + 6, so t_sample is deliberately
+// small here - a read slot with t_sample = 7 sampled at 16 us, just outside the
+// window. Widening the slot instead of shortening the wait keeps the 60 us slot
+// minimum.
 #define T_READ_LOW     3
-#define T_READ_SAMPLE  7    // -> sample ~12 us into the slot; tRDV ends at 15 us
-#define T_READ_HOLD    50   // -> ~65 us slot, above the 60 us minimum
+#define T_READ_SAMPLE  4    // -> sample 13 us after the falling edge
+#define T_READ_HOLD    53   // -> 72 us slot, above the 60 us minimum
 
 static PIO s_pio;
 static uint s_sm;
@@ -38,15 +54,52 @@ static uint s_offset;
 static uint s_pin;
 static bool s_claimed;
 
-// Run one time slot; the sampled version also waits for the bit the state
-// machine puts into the RX FIFO.
-static inline void onewire_slot(uint32_t slot) {
-    pio_sm_put_blocking(s_pio, s_sm, slot);
+static void (*s_idle_hook)(void);
+
+void onewire_set_idle_hook(void (*hook)(void)) {
+    s_idle_hook = hook;
 }
 
-static inline bool onewire_slot_and_sample(uint32_t slot) {
-    pio_sm_put_blocking(s_pio, s_sm, slot);
-    return pio_sm_get_blocking(s_pio, s_sm) != 0;
+// pio_sm_put_blocking() and pio_sm_get_blocking(), except that the idle hook
+// runs while the FIFO is not ready instead of the CPU just spinning. Both
+// waits fall between slots by construction: the state machine starts every
+// slot by pulling, so an empty TX FIFO means it is idle with the bus released,
+// and the RX word only shows up once a slot is completely over.
+static void slot_put(uint32_t slot) {
+    while (pio_sm_is_tx_fifo_full(s_pio, s_sm)) {
+        if (s_idle_hook) {
+            s_idle_hook();
+        }
+    }
+    pio_sm_put(s_pio, s_sm, slot);
+}
+
+static uint32_t slot_get(void) {
+    while (pio_sm_is_rx_fifo_empty(s_pio, s_sm)) {
+        if (s_idle_hook) {
+            s_idle_hook();
+        }
+    }
+    return pio_sm_get(s_pio, s_sm);
+}
+
+// Run one time slot; the sampled version also waits for the bit the state
+// machine puts into the RX FIFO. Both are inert before a successful
+// onewire_init(), because feeding a state machine that is not running would
+// wait forever for a FIFO that nothing drains.
+static void onewire_slot(uint32_t slot) {
+    if (!s_claimed) {
+        return;
+    }
+    slot_put(slot);
+}
+
+static bool onewire_slot_and_sample(uint32_t slot) {
+    if (!s_claimed) {
+        return false;
+    }
+    slot_put(slot);
+    return slot_get() != 0;
 }
 
 bool onewire_init(uint pin) {
@@ -55,7 +108,10 @@ bool onewire_init(uint pin) {
     }
 
     // Set the pad up before handing the pin over to the PIO: high-impedance,
-    // output latch 0, internal pull-up as a spare for the external 4.7k.
+    // output latch 0, internal pull-up as a spare. The internal one is around
+    // 50k and cannot drive a 1-Wire bus by itself, so the external 4.7k stays
+    // mandatory; a second warning: the pin must not touch a bus powered at more
+    // than 3.3 V.
     gpio_init(pin);
     gpio_put(pin, 0);
     gpio_set_dir(pin, GPIO_IN);
@@ -139,6 +195,15 @@ void onewire_write_byte(uint8_t byte) {
     }
 }
 
+// One RX word per sampled bit, and both PIO FIFOs are four words deep, so a
+// read has to be consumed bit by bit: pushing a fifth slot before taking the
+// previous bit back would overflow the RX FIFO and drop that bit silently.
+// Pushing the eight bits of a byte in one go and letting autopush pack them
+// into a single RX word would relax that, but only once the whole transfer is
+// queued at once (DMA), because the TX FIFO would still need refilling every
+// four slots. It would also have to pad the reset pulse to a whole byte to
+// keep the packed words aligned. Not worth the risk for the few milliseconds
+// a scratchpad read takes, now that the idle hook covers that.
 uint8_t onewire_read_byte(void) {
     uint8_t byte = 0;
     for (int i = 0; i < 8; i++) {
@@ -147,4 +212,16 @@ uint8_t onewire_read_byte(void) {
         }
     }
     return byte;
+}
+
+void onewire_write_bytes(const uint8_t *data, size_t count) {
+    while (count--) {
+        onewire_write_byte(*data++);
+    }
+}
+
+void onewire_read_bytes(uint8_t *data, size_t count) {
+    while (count--) {
+        *data++ = onewire_read_byte();
+    }
 }

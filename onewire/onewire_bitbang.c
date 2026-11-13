@@ -40,6 +40,17 @@ static inline void onewire_release(void) {
     gpio_set_dir(s_pin, GPIO_IN);
 }
 
+// Ignored on purpose. A bit-banged slot is one unbroken stretch of GPIO writes
+// inside a critical section, so there is no gap inside a slot to hand the CPU
+// over in, and yielding between slots would buy microseconds at a time. This
+// backend therefore blocks the caller for whole transfers while the PIO one
+// does not. Sensor readings stay comparable between the two builds either way;
+// just do not read a Wi-Fi hiccup in this build as evidence about slot
+// stretching, because the missing polling is a second difference.
+void onewire_set_idle_hook(void (*hook)(void)) {
+    (void)hook;
+}
+
 bool onewire_reset(void) {
     onewire_drive_low();
     busy_wait_us(480);                  // reset pulse
@@ -97,4 +108,16 @@ uint8_t onewire_read_byte(void) {
         }
     }
     return byte;
+}
+
+void onewire_write_bytes(const uint8_t *data, size_t count) {
+    while (count--) {
+        onewire_write_byte(*data++);
+    }
+}
+
+void onewire_read_bytes(uint8_t *data, size_t count) {
+    while (count--) {
+        *data++ = onewire_read_byte();
+    }
 }

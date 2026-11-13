@@ -20,13 +20,24 @@
 ;
 ; The pin is used open-drain style: the program only ever flips its direction
 ; and never its value, so the pad output latch must be 0 and the pin must be
-; pulled up (external 4.7k, plus the internal pull-up as a spare).
+; pulled up. That has to be an external resistor of about 4.7k; the RP2350's
+; internal pull-up is around 50k and on its own is too weak for this bus, so
+; the one enabled in onewire_pio.c is only a spare for a missing external part.
 ;
 ; One SM clock step must equal 1 us; onewire_pio.c derives the divider from
-; clk_sys. Delays are counted with `jmp x--`, whose loop costs one cycle more
-; than the counter value, and the two SET PINDIRS add a cycle each, so every
-; slot comes out roughly 2..4 us longer than its nominal numbers - all the
-; DS18B20 windows here are wide enough to be happy about that.
+; clk_sys. Every delay is a `jmp x--` loop, which runs counter + 1 times, so the
+; waveform is exactly predictable rather than approximate:
+;
+;   held low            t_low + 2 us                (SET, then t_low + 1 loops)
+;   sampled at          t_low + t_sample + 6 us after the falling edge
+;   whole slot          t_low + t_sample + t_hold + 12 us   (read slot)
+;                       t_low + t_hold + 9 us               (write slot)
+;
+; The numbers themselves and the datasheet windows they have to fit are in
+; onewire_pio.c. The read slot is the tight one: the slave's data is only
+; guaranteed valid for tRDV = 15 us from the falling edge, so t_low + t_sample
+; has to stay small; the write and reset windows are hundreds of microseconds
+; wide and take the extra cycles without noticing.
 ; ---------------------------------------------------------------------------
 
 .program onewire
