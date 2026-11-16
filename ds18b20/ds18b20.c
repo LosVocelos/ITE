@@ -55,7 +55,7 @@ ds18b20_status_t ds18b20_start_conversion(void) {
     return DS18B20_OK;
 }
 
-ds18b20_status_t ds18b20_read_temperature(float *temperature_c) {
+ds18b20_status_t ds18b20_read(float *temperature_c) {
     uint8_t scratchpad[SCRATCHPAD_SIZE];
 
     if (!onewire_reset()) {

@@ -43,6 +43,6 @@ const char *ds18b20_status_text(ds18b20_status_t status);
 bool ds18b20_init(void);
 
 ds18b20_status_t ds18b20_start_conversion(void);
-ds18b20_status_t ds18b20_read_temperature(float *temperature_c);
+ds18b20_status_t ds18b20_read(float *temperature_c);
 
 #endif /* DS18B20_H */

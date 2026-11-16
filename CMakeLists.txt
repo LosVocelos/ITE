@@ -15,8 +15,8 @@ pico_sdk_init()
 # libraries carry their .c files as INTERFACE sources and are therefore
 # compiled into the executable itself:
 #
-#   * this directory on the include path, which is where lwIP looks for
-#     lwipopts.h,
+#   * this directory on the include path, which is where app_config.h and
+#     wifi_credentials.h live,
 #   * CYW43_PIO_CLOCK_DIV_INT, which the CYW43 PIO SDIO driver is compiled
 #     with.
 #
@@ -46,6 +46,7 @@ add_subdirectory(ds18b20)   # temperature sensor on that bus
 add_subdirectory(dht11)     # humidity + temperature, own PIO program
 add_subdirectory(bh1750)    # ambient light on I2C
 add_subdirectory(wifi)      # CYW43 association
+add_subdirectory(telemetry) # all readings as one JSON message
 
 pico_enable_stdio_usb(pico2w_sensors_blue 1)
 pico_enable_stdio_uart(pico2w_sensors_blue 0)
