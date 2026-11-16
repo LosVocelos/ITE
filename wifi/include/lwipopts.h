@@ -44,8 +44,13 @@
 // Extra options for the lwIP/SNTP application
 // (see https://www.nongnu.org/lwip/2_1_x/group__sntp__opts.html)
 
-// If we use SNTP we should increase the number of LWIP system timeouts by one
-#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL+1)
+// The number in opt.h's formula counts the stack's own timers and nothing else: SNTP
+// and MQTT are invisible to it, and both take timeouts out of this pool - SNTP one for
+// its request clock, MQTT one cyclic timer per connected client, armed as soon as the
+// TCP connection opens. Running short is not a refused allocation either: sys_timeout()
+// asserts, so the board panics at the first publish attempt instead of reporting an
+// error. Hence both counted by hand, plus room, since an entry is a few tens of bytes.
+#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL+4)
 #define SNTP_MAX_SERVERS            LWIP_DHCP_MAX_NTP_SERVERS
 #define SNTP_GET_SERVERS_FROM_DHCP  LWIP_DHCP_GET_NTP_SRV
 #define SNTP_SERVER_DNS             1

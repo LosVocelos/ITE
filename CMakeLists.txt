@@ -47,6 +47,7 @@ add_subdirectory(dht11)     # humidity + temperature, own PIO program
 add_subdirectory(bh1750)    # ambient light on I2C
 add_subdirectory(wifi)      # CYW43 association
 add_subdirectory(telemetry) # all readings as one JSON message
+add_subdirectory(mqtt)      # ... and sends it to a broker
 
 pico_enable_stdio_usb(pico2w_sensors_blue 1)
 pico_enable_stdio_uart(pico2w_sensors_blue 0)

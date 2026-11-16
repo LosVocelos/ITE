@@ -18,6 +18,27 @@
 #define WIFI_SCAN_ATTEMPTS  3
 #define WIFI_RETRY_DELAY_MS 1000
 
+// How long the first message waits for the clock to be set before going out without
+// a timestamp. The SNTP client starts with a random delay of up to five seconds of
+// its own, so this has to be comfortably above that.
+#define NTP_FIRST_SYNC_WAIT_MS 10000
+
+// ---------------------------------------------------------------------------
+// MQTT
+// ---------------------------------------------------------------------------
+
+// Dotted-decimal only: the address is parsed by hand, so no name resolution is
+// involved. The broker's login is in wifi_credentials.h.
+#define MQTT_BROKER_ADDRESS "147.228.124.47"
+#define MQTT_BROKER_PORT    1883
+
+// One topic for everything this board reports, team name from below.
+#define MQTT_TOPIC "ite26/" TEAM_NAME
+
+// How long the broker may hear nothing from us before it drops the session. The
+// client sends its own pings inside that, see mqtt/mqtt_out.c.
+#define MQTT_KEEP_ALIVE_S 60
+
 // ---------------------------------------------------------------------------
 // Pins
 // ---------------------------------------------------------------------------
@@ -55,6 +76,6 @@
 // off the wait rather than added to it, so 60000 is sixty seconds and not sixty plus
 // change. It has to stay above a second, for the DS18B20's conversion, and above the
 // DHT11's own one-second minimum between readings.
-#define REPORT_PERIOD_MS 10000
+#define REPORT_PERIOD_MS 60000
 
 #endif /* APP_CONFIG_H */

@@ -12,6 +12,7 @@
 #include "pico/util/datetime.h"
 #include "pico/aon_timer.h"
 #include "pico/mutex.h"
+#include "pico/util/datetime.h"     // timespec_to_us()
 
 // The networks this firmware may join, in order of preference, from
 // wifi_credentials.h. An empty SSID is an unused slot; a third network is one more
@@ -151,15 +152,56 @@ void sntp_get_system_time_us(uint32_t *sec_ptr, uint32_t * us_ptr) {
     *us_ptr = sys_ts.tv_nsec / 1000;
 }
 
+// The AON timer counts whole milliseconds - aon_timer_get_resolution() says so, and the
+// powman timer behind it is a 1 kHz counter with a register in milliseconds - so the
+// microseconds of a timestamp come from the M0+ system timer, a 64-bit counter that
+// counts microseconds.
+//
+// The two are joined by an anchor: the clock in microseconds, and what time_us_64() read
+// at that moment. A reading is the anchor plus whatever the fine counter has run since.
+// While the chip is awake both are divided off the same 12 MHz crystal - aon_timer_start()
+// asks for powman_timer_set_1khz_tick_source_xosc() - so they cannot drift apart, and a
+// disagreement of a whole millisecond means something actually moved: an NTP correction,
+// or a wake from dormant, during which the AON timer ran off the LPOSC and the system
+// timer did not run at all. That is when the anchor is retaken.
+//
+// What this is and is not: the last three digits are interpolated between the
+// millisecond ticks, consistent with each other, and going backwards only for the up to
+// one millisecond that an NTP correction can move the clock by. The instant they describe
+// is still only as accurate as the AON timer's millisecond plus whatever the NTP round
+// trip cost.
+static int64_t s_clock_base_us;       // the UTC clock in microseconds, as of ...
+static uint64_t s_clock_base_fine;    // ... this time_us_64() reading
+static bool s_clock_anchored;
+
 // function for user code to safely read the system time (UTC) asynchronously
 int get_time_utc(struct timespec *ts_ptr) {
-    int retval = 1;
-    if (mutex_enter_timeout_ms(&aon_timer_mutex, 10)) {
-        aon_timer_get_time(ts_ptr);
-        mutex_exit(&aon_timer_mutex);
-        retval = 0;
+    if (!mutex_enter_timeout_ms(&aon_timer_mutex, 10)) {
+        return 1;
     }
-    return retval;
+
+    struct timespec aon;
+    aon_timer_get_time(&aon);
+    uint64_t fine = time_us_64();
+
+    int64_t aon_us = (int64_t)timespec_to_us(&aon);      // pico/util/datetime.h
+    int64_t us = s_clock_base_us + (int64_t)(fine - s_clock_base_fine);
+
+    // The first reading establishes the anchor; afterwards it is retaken when the AON
+    // timer is a millisecond behind where the extrapolation puts it, or ahead of it,
+    // which is what an NTP correction looks like from here.
+    if (!s_clock_anchored || aon_us + 1000 <= us || aon_us > us) {
+        s_clock_base_us = aon_us;
+        s_clock_base_fine = fine;
+        s_clock_anchored = true;
+        us = aon_us;
+    }
+
+    mutex_exit(&aon_timer_mutex);
+
+    ts_ptr->tv_sec = (time_t)(us / 1000000);
+    ts_ptr->tv_nsec = (long)(us % 1000000) * 1000;
+    return 0;
 }
 
 bool wifi_connect(void) {

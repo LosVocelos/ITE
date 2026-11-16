@@ -9,6 +9,7 @@
 //   bh1750/        ambient light on I2C
 //   wifi/          CYW43 bring-up, scan, association, clock
 //   telemetry/     all readings as one JSON message
+//   mqtt/          that message to the broker
 
 #include <stdio.h>
 #include <stdlib.h>     // setenv()
@@ -22,6 +23,7 @@
 #include "bh1750.h"
 #include "ds18b20.h"
 #include "dht11.h"
+#include "mqtt_out.h"
 #include "onewire.h"
 #include "telemetry.h"
 #include "wifi.h"
@@ -103,8 +105,8 @@ typedef struct {
     bool have_illumination;
 } readings_t;
 
-// The readings of one instant as one team message. Printed for now; the same string
-// is what goes onto the network later.
+// The readings of one instant as one team message: put on the console, and handed to
+// the broker as exactly the same string.
 static void send_team_message(const readings_t *readings) {
     char timestamp[32];
     const char *stamp = NULL;
@@ -149,7 +151,9 @@ static void send_team_message(const readings_t *readings) {
 
     char json[TELEMETRY_MAX_LEN];
     telemetry_format(&message, json, sizeof(json));
+
     puts(json);
+    mqtt_out_publish(json);
 }
 
 // One round of measuring: everything is started first and picked up afterwards, so
@@ -231,12 +235,23 @@ int main(void) {
     // Which zone the clock's UTC time is printed in. For the format see
     // https://ftp.gnu.org/old-gnu/Manuals/glibc-2.2.3/html_node/libc_431.html, or
     // copy one from https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
-    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    // setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
 
     // One round, one message, one wait. The five seconds at the top of main are more
     // than the second of warm-up the DHT11 asks for, so this starts straight away and
     // the first message goes out at once - without a timestamp if NTP has not
     // answered by then, which is what leaving the key out is for.
+    
+    // Wait for the first NTP answer, but only so long. A network that lets the board
+    // associate and then ignores NTP - UDP 123 is filtered on plenty of faculty
+    // networks - would otherwise stop the sensors for good, and a message without a
+    // timestamp key is a smaller loss than no message at all. Once the clock does
+    // arrive, the key comes back on its own.
+    absolute_time_t clock_due = make_timeout_time_ms(NTP_FIRST_SYNC_WAIT_MS);
+    while (!wifi_time_is_set() && !time_reached(clock_due)) {
+        idle_ms(100);
+    }
+    
     absolute_time_t wakeup = get_absolute_time();
     while (true) {
 

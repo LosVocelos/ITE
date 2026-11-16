@@ -4,14 +4,15 @@ ITE, that's all you need to know...
 ## What is here
 
 Firmware for a Raspberry Pi Pico 2 W that reads a DS18B20 temperature sensor, a
-DHT11 humidity sensor and a BH1750 light sensor and prints them on the USB serial
-console, while keeping a Wi-Fi connection up.
+DHT11 humidity sensor and a BH1750 light sensor, prints them on the USB serial
+console and publishes them to an MQTT broker, while keeping a Wi-Fi connection up.
 
 ```
 CMakeLists.txt      executable, app-wide settings, one line per component
 main.c              bring-up and the measure/print loop
-app_config.h        pins, auth mode, sampling, team name, report period, CRC
-wifi_credentials.h  the SSIDs and their passwords - local only, gitignored
+app_config.h        pins, auth mode, sampling, team name, report period, broker
+wifi_credentials.h  the SSIDs, their passwords, the broker login - local only,
+                    gitignored
 wifi_credentials.example.h
                     ... the tracked template to copy it from
 onewire/            1-Wire bus master
@@ -36,6 +37,9 @@ wifi/               CYW43 bring-up, scan, join, clock, MAC/IP printing
 telemetry/          all readings as one JSON message
   telemetry.c       formatting only - no sensors, no clock, no socket
   include/telemetry.h
+mqtt/               that message to the broker
+  mqtt_out.c        connection bookkeeping only - lwIP brings the protocol
+  include/mqtt_out.h
 tools/piotrace.py   runs a .pio file on a tiny interpreter, to check the
                     timings claimed in the comments
 ```
@@ -94,9 +98,8 @@ second case needs.
 
 ## One message a minute
 
-Every `REPORT_PERIOD_MS` the loop puts the readings it has into one JSON object and
-prints it, which is the same object that gets posted somewhere once there is a URL to
-post it to:
+Every `REPORT_PERIOD_MS` the loop puts the readings it has into one JSON object,
+prints it and hands it to the broker (next section):
 
 ```json
 {"team_name":"blue","timestamp":"2026-11-16T18:04:22.118374","temperature":21.73,"humidity":43.2,"illumination":602}
@@ -132,6 +135,48 @@ alarms run in interrupt context, and assembling a message means talking to three
 buses, taking a mutex and printing. The readings themselves are as fresh as the loop
 that samples them - one to two seconds - so the report never waits for a measurement
 of its own.
+
+## Out to the broker
+
+The same string goes to `MQTT_TOPIC` on the broker named in `app_config.h` - the login
+is in `wifi_credentials.h` with the Wi-Fi passwords. It runs on
+`pico_lwip_mqtt`, lwIP's own MQTT client that the SDK already carries, so
+`mqtt/mqtt_out.c` holds no protocol code, only the state around it. QoS 0 and no
+retain, like the Python client of the exercise: these readings are worth the minute
+they were taken in and the next one is on its way.
+
+Nothing waits for the broker, which is the point of the shape this is in.
+
+- `mqtt_out_publish()` returns as it is called. With no connection it starts one and
+  keeps the message; when the CONNACK lands - later, from the polling the loop already
+  does - that message goes out. Only the newest is kept, because by the time a broker
+  is worth talking to again a minute-old reading has been overtaken anyway.
+- a new attempt is made by the next message rather than by a loop of its own, and
+  every way this can fail does report itself: a TCP connection that breaks calls the
+  connection callback, a CONNACK that never comes is reported after
+  `MQTT_CONNECT_TIMOUT` (100 s), and so is a link that drops later on.
+- one line per break in the connection, not one per attempt. A broker that is down is
+  down every period, which is not worth a line every period.
+
+The client id is the team name and the RP2350's own serial number, which is not
+decoration: a broker answers a CONNECT that repeats an id it already has by dropping
+the client that had it first, so two boards running this firmware would take turns
+being connected.
+
+Two numbers are load-bearing, and one of them was learned the hard way.
+`MEMP_NUM_SYS_TIMEOUT` in `wifi/include/lwipopts.h` counts the stack's own timers -
+seven in this configuration - and every application on top takes one of its own out of
+the same pool: SNTP one, MQTT one cyclic timer per client, armed the moment the TCP
+connection opens. That pool is not one lwIP refuses allocation from, it asserts, so
+being one short is a panic and a stopped board rather than an error code; it is
+`LWIP_NUM_SYS_TIMEOUT_INTERNAL+4` now, and the next lwIP application added needs to
+count itself there too.
+
+The client also takes about half a kilobyte from lwIP's heap (`MEM_SIZE`, 4000), which
+says "no client slot free" if it ever runs out, and one packet has to fit
+`MQTT_OUTPUT_RINGBUF_SIZE` (256) whole - topic and longest message are 215 bytes here.
+There is a `_Static_assert` in `mqtt/mqtt_out.c` for that second one, so growing them
+is a compile error rather than a message that quietly never arrives.
 
 ## Telling the sensor is gone
 
