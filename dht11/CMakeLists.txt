@@ -1,7 +1,5 @@
 # DHT11 humidity + temperature sensor on one pin. Public API: include/dht11.h.
-#
-# The timing lives in dht11.pio, so unlike ds18b20/ this folder owns a PIO
-# program of its own and needs hardware_pio compiled in.
+# The pulse timing lives in dht11.pio, a PIO program of this folder's own.
 
 pico_generate_pio_header(${APP_TARGET} ${CMAKE_CURRENT_LIST_DIR}/dht11.pio)
 

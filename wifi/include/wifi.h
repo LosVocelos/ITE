@@ -15,16 +15,13 @@ bool wifi_time_is_set(void);
 // asking once wifi_time_is_set() says there is a time to have.
 int get_time_utc(struct timespec *ts_ptr);
 
-// Brings up the CYW43, scans and prints the networks it found, and joins the
-// preferred one of the two in wifi_credentials.h - then prints the MAC address and
-// the lease it got back. A wanted network that is not seen is retried
-// WIFI_SCAN_ATTEMPTS scans in total, WIFI_RETRY_DELAY_MS apart. Returns false when
-// there is no network; the caller can keep going and retry later.
+// Brings up the CYW43, scans and prints what it found, joins the preferred of the two
+// networks in wifi_credentials.h, prints the MAC and the lease. Retries the scan
+// WIFI_SCAN_ATTEMPTS times. False means no network; the caller can carry on regardless.
 bool wifi_connect(void);
 
-// pico_cyw43_arch_lwip_poll has no background thread, so the stack only moves
-// when somebody asks it to. Call this whenever the application is otherwise
-// waiting - it also services the CYW43 SDIO bus.
+// pico_cyw43_arch_lwip_poll has no background thread, so the stack only moves when asked.
+// Call this whenever the application is otherwise waiting; it services the SDIO bus too.
 static inline void wifi_poll(void) {
     cyw43_arch_poll();
 }

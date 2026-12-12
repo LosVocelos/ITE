@@ -1,15 +1,11 @@
-// Pico 2 W: reads a DS18B20, a DHT11 and a BH1750 and reports them over the USB
-// serial console, while keeping a Wi-Fi connection up.
+// Pico 2 W: reads a DS18B20, a DHT11 and a BH1750 once per period, prints one JSON
+// message and publishes it over MQTT, keeping Wi-Fi and the clock up in between.
 //
-// Layout:
-//   app_config.h   pins, timing knobs, team name
-//   onewire/       1-Wire bus driver (PIO or bit-bang)
-//   ds18b20/       sensor commands, scratchpad, CRC
-//   dht11/         humidity + temperature, timed by its own PIO program
-//   bh1750/        ambient light on I2C
-//   wifi/          CYW43 bring-up, scan, association, clock
-//   telemetry/     all readings as one JSON message
-//   mqtt/          that message to the broker
+//   app_config.h   pins, timing knobs, broker, team name
+//   onewire/       1-Wire bus driver (PIO)      ds18b20/  its commands and CRC
+//   dht11/         humidity + temperature       bh1750/   ambient light on I2C
+//   wifi/          CYW43 bring-up, scan, join, clock
+//   telemetry/     readings as one JSON message mqtt/    ... to the broker
 
 #include <stdio.h>
 #include <stdlib.h>     // setenv()
@@ -28,11 +24,9 @@
 #include "telemetry.h"
 #include "wifi.h"
 
-// Waits out a period with the CPU idle rather than spinning, and still keeps the
-// stack moving: pico_cyw43_arch_lwip_poll has no thread of its own, and
-// cyw43_arch_wait_for_work_until() sleeps until either this deadline or the driver
-// having work to do, whichever comes first.
-
+// Idle rather than spin, and keep the stack moving while doing it: this lwIP
+// configuration has no thread, so cyw43_arch_poll() is what runs the scan, the clock and
+// the MQTT callbacks.
 static void idle_to_absolute(absolute_time_t deadline) {
     do {
         wifi_poll();
@@ -53,11 +47,9 @@ static void blink_leds(void) {
     gpio_put(LED_PIN, false);
 }
 
-// The three below print only why a sensor has nothing to say, and only when that
-// changes: the message is the output now, so a reading costs no line, a sensor that
-// stays unplugged costs one line, and a contact that flakes keeps mentioning itself.
-// Seeding the last status with OK means a sensor that has been fine all along is
-// silent from the first round.
+// The three below print only why a sensor has nothing to say, and only when that changes:
+// the message is the output now, so a reading costs no line and a sensor that stays
+// unplugged costs one. Seeding the previous status with OK keeps a happy sensor silent.
 static void warn_ds18b20(ds18b20_status_t status) {
     static ds18b20_status_t previous = DS18B20_OK;
 
@@ -87,13 +79,10 @@ static void warn_bh1750(bh1750_status_t status) {
     }
 }
 
-// What the sensors said last. The loop samples each of them as often as that sensor
-// allows, so a report takes what is here instead of starting measurements of its own
-// and waiting for them: the oldest number in a message is then one sample period
-// old, not one report period.
-//
-// A reading that has gone bad is taken out again rather than kept, so a message
-// never sends the temperature of a sensor that was unplugged a minute ago.
+// What the sensors said last. A message takes what is here rather than measuring of its
+// own, so the oldest number in it is one sample period old, not one report period. A
+// reading that goes bad is dropped again, so a message cannot carry the temperature of a
+// sensor that was unplugged a minute ago.
 typedef struct {
     float ds18b20_c;
     float dht11_c;
@@ -105,8 +94,6 @@ typedef struct {
     bool have_illumination;
 } readings_t;
 
-// The readings of one instant as one team message: put on the console, and handed to
-// the broker as exactly the same string.
 static void send_team_message(const readings_t *readings) {
     char timestamp[32];
     const char *stamp = NULL;
@@ -118,10 +105,9 @@ static void send_team_message(const readings_t *readings) {
         if (get_time_utc(&now) == 0) {
             pico_localtime_r(&now.tv_sec, &broken_down);
 
-            // Everything but the microseconds: strftime can print the calendar time
-            // and has no conversion for a fraction of a second. It returns 0 when the
-            // buffer cannot hold the date, and half a timestamp must not leave here as
-            // a whole one.
+            // strftime has no conversion for a fraction of a second, so the microseconds
+            // are appended by hand. It returns 0 when the buffer is too small, and half a
+            // timestamp must not leave here as a whole one.
             size_t used = strftime(timestamp, sizeof(timestamp), "%FT%T.", &broken_down);
             int tail = used > 0 ? snprintf(timestamp + used, sizeof(timestamp) - used,
                                            "%06ld", (long)(now.tv_nsec / 1000))
@@ -136,9 +122,8 @@ static void send_team_message(const readings_t *readings) {
         .team_name = TEAM_NAME,
         .timestamp = stamp,
 
-        // The DS18B20 is the thermometer of this board; when it is not answering,
-        // the DHT11's own number stands in for it - see the note about that in
-        // README.md. Neither there means no temperature key at all.
+        // The DS18B20 is this board's thermometer; the DHT11's own number stands in when
+        // it is not answering (the BH1750 has no temperature to give at all).
         .temperature_c = readings->have_ds18b20 ? readings->ds18b20_c : readings->dht11_c,
         .has_temperature = readings->have_ds18b20 || readings->have_dht11,
 
@@ -156,16 +141,11 @@ static void send_team_message(const readings_t *readings) {
     mqtt_out_publish(json);
 }
 
-// One round of measuring: everything is started first and picked up afterwards, so
-// the round costs the slowest sensor's time rather than the sum of them - the DHT11's
-// 25 ms and the BH1750's 120 ms land inside the DS18B20's 750 ms.
-//
-// That 750 ms is waited out rather than polled, and that is the parts' fault and not
-// ours: a DS18B20 powered from VDD shows nothing on the bus while it converts - the
-// completion signalling the datasheet describes exists only for parasite-powered
-// buses - and a BH1750 has no status register to ask about at all. The DHT11 is the
-// one that does answer while it works, and dht11_read() polls its five bytes and
-// returns as soon as they are in.
+// One round: everything is started first and collected afterwards, so the round costs the
+// slowest sensor rather than the sum - the DHT11's 25 ms and the BH1750's 120 ms land
+// inside the DS18B20's 750 ms. That 750 ms is waited out, not polled, because a VDD-powered
+// DS18B20 shows nothing on the bus while it converts (the completion signalling in the
+// datasheet is parasite-power only) and a BH1750 has no status register to ask.
 static void measure_all(readings_t *readings, bool bus_ok, bool dht11_ok) {
     if (dht11_ok) {
         dht11_start_measurement();
@@ -208,64 +188,46 @@ int main(void) {
 
     gpio_init(LED_PIN);
     gpio_set_dir(LED_PIN, GPIO_OUT);
-    sleep_ms(5000);
+    sleep_ms(5000);          // also covers the DHT11's second of warm-up
     printf("Initializing...\n");
 
-    // A dead network is not a reason to stop measuring temperatures, so the
-    // result is only reported, not acted upon.
+    // A dead network is not a reason to stop measuring temperatures, so the result is
+    // reported and not acted upon.
     wifi_connect();
 
-    // Reading the scratchpad takes a few milliseconds, and the driver spends
-    // that waiting on the bus rather than sleeping. Handing the wait over to
-    // wifi_poll() keeps the stack moving without idle_ms() having to cover the
-    // transfers as well. Installed only once the Wi-Fi stack is up, because
-    // cyw43_arch_poll() is not usable before it is initialised.
+    // A scratchpad read spends milliseconds waiting on the bus; handing that wait to
+    // wifi_poll() keeps the stack moving. Only once the stack is up, since
+    // cyw43_arch_poll() is not usable before cyw43_arch_init().
     onewire_set_idle_hook(wifi_poll);
 
-    // False only when the bus itself is unusable (stuck low, or no free
-    // state machine), which a reset pulse would report the same way anyway.
     bool bus_ok = ds18b20_init();
     bool dht11_ok = dht11_init(DHT11_PIN);
-    // No result to check: the sensor announces itself through the status of every
-    // read, and is asked again on each one, so it can show up later.
     bh1750_init(BH1750_I2C, BH1750_SDA_PIN, BH1750_SCL_PIN, BH1750_I2C_ADDRESS);
 
     readings_t readings = {0};
 
-    // Which zone the clock's UTC time is printed in. For the format see
-    // https://ftp.gnu.org/old-gnu/Manuals/glibc-2.2.3/html_node/libc_431.html, or
-    // copy one from https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
+    // Uncomment to print the timestamp in a zone instead of UTC; the string is from
+    // https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
     // setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
 
-    // One round, one message, one wait. The five seconds at the top of main are more
-    // than the second of warm-up the DHT11 asks for, so this starts straight away and
-    // the first message goes out at once - without a timestamp if NTP has not
-    // answered by then, which is what leaving the key out is for.
-    
-    // Wait for the first NTP answer, but only so long. A network that lets the board
-    // associate and then ignores NTP - UDP 123 is filtered on plenty of faculty
-    // networks - would otherwise stop the sensors for good, and a message without a
-    // timestamp key is a smaller loss than no message at all. Once the clock does
-    // arrive, the key comes back on its own.
+    // Wait for the first NTP answer, but only so long: UDP/123 is filtered on plenty of
+    // networks and the sensors must not stop for that. A message with no timestamp key is
+    // the smaller loss, and the key comes back by itself when the clock lands.
     absolute_time_t clock_due = make_timeout_time_ms(NTP_FIRST_SYNC_WAIT_MS);
     while (!wifi_time_is_set() && !time_reached(clock_due)) {
         idle_ms(100);
     }
-    
+
     absolute_time_t wakeup = get_absolute_time();
     while (true) {
-
         measure_all(&readings, bus_ok, dht11_ok);
         send_team_message(&readings);
-
         blink_leds();
 
-        // What the round took comes off the wait instead of being added to it, so the
-        // time between two messages is REPORT_PERIOD_MS and not that plus the second
-        // the sensors needed - and it is measured from the start of the round rather
-        // than from its end, so a round that is sometimes slower does not push the
-        // next one along either. A round that ever outgrew the period simply starts
-        // the next one immediately.
+        // The round's own time comes off the wait instead of being added to it, and the
+        // next deadline is counted from this round's start, so the messages are
+        // REPORT_PERIOD_MS apart whatever a slow round does. One that ever outgrew the
+        // period simply starts the next at once.
         absolute_time_t next_wakeup = delayed_by_ms(wakeup, REPORT_PERIOD_MS);
         if (time_reached(next_wakeup)) {
             next_wakeup = get_absolute_time();

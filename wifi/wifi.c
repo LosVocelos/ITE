@@ -9,7 +9,6 @@
 #include "lwip/netif.h"
 #include "pico/time.h"
 #include "lwip/apps/sntp.h"
-#include "pico/util/datetime.h"
 #include "pico/aon_timer.h"
 #include "pico/mutex.h"
 #include "pico/util/datetime.h"     // timespec_to_us()
@@ -44,9 +43,8 @@ static void print_ipv4_settings(void) {
     printf("Gateway    : %s\n", ip4addr_ntoa(netif_ip4_gw(netif_default)));
 }
 
-// Waits without stopping the stack: pico_cyw43_arch_lwip_poll has no thread of its
-// own, so nothing - including the scan being waited for - moves while this runs
-// unless somebody keeps calling cyw43_arch_poll().
+// Waits without stopping the stack: pico_cyw43_arch_lwip_poll has no thread of its own,
+// so nothing - not even the scan being waited for - moves unless someone polls.
 static void wifi_wait_ms(uint32_t ms) {
     absolute_time_t until = make_timeout_time_ms(ms);
 
@@ -56,17 +54,16 @@ static void wifi_wait_ms(uint32_t ms) {
     } while (!time_reached(until));
 }
 
-// The driver calls this once per access point it found, from inside wifi_poll().
-// It prints as it goes instead of collecting a list: the driver reuses a single
-// result buffer, and the one thing worth keeping after the scan is whether any of
-// the wanted networks was on the list.
+// Called once per access point found, from inside wifi_poll(). Prints as it goes rather
+// than collecting a list: the driver reuses one result buffer, and the only thing worth
+// keeping afterwards is whether a wanted network was on it.
 static int print_access_point(void *env, const cyw43_ev_scan_result_t *access_point) {
     if (!access_point) {
         return 0;
     }
 
-    // ssid is a bare 32-byte field with a separate length; nothing promises it ends
-    // in a zero, so it goes to neither printf nor strcmp directly.
+    // A bare 32-byte field with a separate length and no promise of a terminating zero,
+    // so it goes to neither printf nor strcmp as it is.
     char ssid[sizeof(access_point->ssid) + 1];
     size_t len = access_point->ssid_len < sizeof(access_point->ssid)
                      ? access_point->ssid_len
@@ -86,9 +83,6 @@ static int print_access_point(void *env, const cyw43_ev_scan_result_t *access_po
 }
 
 // One scan, printed to the console. Returns which network to join, or -1 for none.
-//
-// The example in pico-examples starts this from an async worker; there is nothing
-// else to run here, so it is started and waited out in place.
 static int wifi_scan(void) {
     cyw43_wifi_scan_options_t options = {0};
 
@@ -152,24 +146,17 @@ void sntp_get_system_time_us(uint32_t *sec_ptr, uint32_t * us_ptr) {
     *us_ptr = sys_ts.tv_nsec / 1000;
 }
 
-// The AON timer counts whole milliseconds - aon_timer_get_resolution() says so, and the
-// powman timer behind it is a 1 kHz counter with a register in milliseconds - so the
-// microseconds of a timestamp come from the M0+ system timer, a 64-bit counter that
-// counts microseconds.
+// The AON timer counts whole milliseconds and has nothing finer, so the microseconds of
+// a timestamp are interpolated from the M0+ system timer: this is an anchor - the clock
+// in microseconds, and what time_us_64() read at that moment - and a reading is the anchor
+// plus whatever the fine counter has run since.
 //
-// The two are joined by an anchor: the clock in microseconds, and what time_us_64() read
-// at that moment. A reading is the anchor plus whatever the fine counter has run since.
-// While the chip is awake both are divided off the same 12 MHz crystal - aon_timer_start()
-// asks for powman_timer_set_1khz_tick_source_xosc() - so they cannot drift apart, and a
-// disagreement of a whole millisecond means something actually moved: an NTP correction,
-// or a wake from dormant, during which the AON timer ran off the LPOSC and the system
-// timer did not run at all. That is when the anchor is retaken.
-//
-// What this is and is not: the last three digits are interpolated between the
-// millisecond ticks, consistent with each other, and going backwards only for the up to
-// one millisecond that an NTP correction can move the clock by. The instant they describe
-// is still only as accurate as the AON timer's millisecond plus whatever the NTP round
-// trip cost.
+// While the chip is awake both counters are divided off the same 12 MHz crystal, so they
+// cannot drift apart; a disagreement of a whole millisecond therefore means something
+// moved - an NTP correction, or a wake from dormant, where the AON timer ran off the LPOSC
+// and the system timer not at all - and that is when the anchor is retaken. The last three
+// digits are consistent with each other and only as accurate as the AON timer's
+// millisecond plus the NTP round trip.
 static int64_t s_clock_base_us;       // the UTC clock in microseconds, as of ...
 static uint64_t s_clock_base_fine;    // ... this time_us_64() reading
 static bool s_clock_anchored;
@@ -187,9 +174,8 @@ int get_time_utc(struct timespec *ts_ptr) {
     int64_t aon_us = (int64_t)timespec_to_us(&aon);      // pico/util/datetime.h
     int64_t us = s_clock_base_us + (int64_t)(fine - s_clock_base_fine);
 
-    // The first reading establishes the anchor; afterwards it is retaken when the AON
-    // timer is a millisecond behind where the extrapolation puts it, or ahead of it,
-    // which is what an NTP correction looks like from here.
+    // Retaken on the first reading, and whenever the AON timer disagrees by a
+    // millisecond in either direction.
     if (!s_clock_anchored || aon_us + 1000 <= us || aon_us > us) {
         s_clock_base_us = aon_us;
         s_clock_base_fine = fine;
@@ -215,9 +201,8 @@ bool wifi_connect(void) {
     cyw43_arch_enable_sta_mode();
     print_mac();
 
-    // The wanted access point can be slow to answer or simply not in range, so the
-    // whole scan is tried a few times before the network is written off; the
-    // sensors do not care either way.
+    // The wanted access point can be slow to answer or simply out of range, so the scan
+    // is repeated before the network is written off; the sensors do not care either way.
     for (int attempt = 1; attempt <= WIFI_SCAN_ATTEMPTS; attempt++) {
         if (attempt > 1) {
             wifi_wait_ms(WIFI_RETRY_DELAY_MS);

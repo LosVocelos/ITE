@@ -4,12 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// One team message: what every sensor said at one instant, in the shape the
-// evaluation side reads.
-//
-// A value the sensors did not answer for is left out of the message rather than
-// sent as a zero, so a missing key always means "no reading" - which a 0 in the
-// humidity field could not say on its own.
+// One team message: what every sensor said at one instant, in the shape the evaluation
+// side reads. A value with no reading behind it is left out rather than sent as a zero, so
+// a missing key always means "no reading".
 typedef struct {
     const char *team_name;
 

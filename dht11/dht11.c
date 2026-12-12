@@ -1,10 +1,7 @@
-// DHT11 humidity + temperature sensor. The waveform lives in dht11.pio; this
-// file arms a measurement and decodes what the state machine measured.
-//
-// The C side follows https://github.com/vmilea/pico_dht (MIT) in spirit, but not
-// in shape: that driver measures synchronously and offers DMA, while this one
-// splits start and collect like ds18b20/ does. DMA is left out on purpose - five
-// RX words are quick enough to pick up by hand, and it keeps DMA channels free.
+// DHT11 humidity + temperature sensor. The waveform lives in dht11.pio; this file arms a
+// measurement and decodes what the state machine measured. The split into start and
+// collect is this project's own; DMA is left out - five RX words are quicker to pick up
+// by hand than to set up, and it leaves the channels free.
 
 #include <stddef.h>
 #include <stdio.h>
@@ -16,25 +13,20 @@
 #include "hardware/pio.h"
 #include "pico/time.h"
 
-// One state machine step per microsecond, as in the 1-Wire driver. Enough
-// resolution to tell the sensor's 26 us "0" from its 70 us "1", and slow enough
-// that a stretched loop cannot be mistaken for a bit.
+// One state machine step per microsecond, as in the 1-Wire driver: enough resolution to
+// tell the 26 us "0" from the 70 us "1", slow enough that a stretched loop is not a bit.
 #define SM_CLOCK_HZ 1000000u
 
-// The sensor wants at least 18 ms of low before it answers; the program holds
-// the line exactly this many microseconds. (A DHT22 wants 1 ms instead, and
-// scales the same five bytes differently - those two places are all that would
-// change.)
+// At least 18 ms of low before the sensor answers. (A DHT22 wants 1 ms and scales the
+// same five bytes differently - those two numbers are all that would change.)
 #define START_SIGNAL_US 18000u
 
-// High pulses are timed in 2 us steps (see pulse_measurement_clocks_per_loop in
-// dht11.pio), so this is the width a pulse has to exceed to count as a 1. The
-// datasheet's 26..28 us and 70 us leave plenty of room around the middle.
+// Pulses are timed in 2 us steps (see dht11.pio), so this is what a pulse has to exceed
+// to count as a 1; 26..28 us and 70 us leave room around the middle.
 #define LONG_PULSE_THRESHOLD_US 50u
 
-// Start pulse 18 ms, response 20..40 us, 40 bits about 4 ms: the whole exchange
-// is well under 25 ms. This deadline therefore only ever expires when the sensor
-// is missing, unpowered or wired somewhere else.
+// The whole exchange is under 25 ms, so this deadline only expires when the sensor is
+// missing, unpowered or wired somewhere else.
 #define RESPONSE_TIMEOUT_US 60000
 
 #define PAYLOAD_SIZE 5    // humidity int, humidity dec, temperature int, temperature dec, checksum
@@ -67,17 +59,14 @@ bool dht11_init(uint pin) {
         dht11_deinit();
     }
 
-    // Input with the pull-up enabled, so the line idles high before anything is
-    // claimed. DHT11 modules carry a 4.7k..10k pull-up themselves; the internal
-    // one of roughly 50k is a spare for a bare sensor, not for a long wire.
+    // Input with pull-up so the line idles high. Modules carry a 4.7k..10k one; the
+    // internal ~50k is a spare for a bare sensor, not for a long wire.
     gpio_init(pin);
     gpio_set_dir(pin, GPIO_IN);
     gpio_pull_up(pin);
 
-    // Asked for the pin's range, but on this board (RP2350A, 30 GPIOs) the helper
-    // ignores that and takes the first PIO with a free state machine and room for
-    // the 17 instructions: pio1 holds the CYW43 program and the 1-Wire one, so
-    // this one lands in pio0 - which is fine, the pin is routed below either way.
+    // Which PIO block this lands in is the helper's choice (here pio0, since pio1 holds
+    // the CYW43 and 1-Wire programs); the pin is routed to it below either way.
     if (!pio_claim_free_sm_and_add_program_for_gpio_range(&dht11_program, &s_pio, &s_sm,
                                                           &s_offset, pin, 1, true)) {
         printf("[DHT11 Error] No free PIO state machine for pin %d\n", pin);
@@ -89,9 +78,8 @@ bool dht11_init(uint pin) {
     s_claimed = true;
     s_measuring = false;
 
-    // No stuck-line check here, unlike the 1-Wire driver: the datasheet lets the
-    // sensor hold the line low while it powers up, and a sensor that never
-    // releases it reports DHT11_NO_SENSOR on the first read anyway.
+    // No stuck-line check, unlike the 1-Wire driver: the datasheet lets the sensor hold
+    // the line low while it powers up, and one that never releases it reports NO_SENSOR.
     return true;
 }
 
@@ -119,31 +107,26 @@ void dht11_start_measurement(void) {
     // and autopushing every 8 bits leaves one byte per RX word in bits 7:0.
     sm_config_set_in_shift(&c, false, true, 8);
 
-    // Re-initialising per measurement is also what recovers the state machine
-    // after a timeout: it halts it, empties both FIFOs and clears any sticky
-    // overflow from a read that was given up on.
+    // Re-initialising per measurement is also the recovery after a timeout: it halts the
+    // state machine, empties both FIFOs and clears a sticky overflow.
     pio_sm_init(s_pio, s_sm, s_offset, &c);
 
-    // The two numbers the program needs, in the counter units it works in. Both
-    // are pulled into registers by hand below because the program itself never
-    // pulls - it is busy timing from its very first instruction.
+    // The two numbers the program needs, in the counter units it works in. It never pulls
+    // for itself - it is timing from its first instruction - so both go in by hand.
     pio_sm_put_blocking(s_pio, s_sm, START_SIGNAL_US / dht11_start_signal_clocks_per_loop);
     pio_sm_put_blocking(s_pio, s_sm, LONG_PULSE_THRESHOLD_US / dht11_pulse_measurement_clocks_per_loop);
-    // Note the first argument: pio_encode_pull() takes (if_empty, block), so
-    // (false, true) is the program's `pull block`. (true, true) assembles
-    // `pull if_empty`, which silently does nothing once the OSR holds 32 bits -
-    // the second pull below is then skipped, the pulse threshold keeps the start
-    // pulse's 18000, every bit measures as a 0, and the sensor answers with a
-    // payload of zeros.
+    // pio_encode_pull() takes (if_empty, block), so (false, true) is `pull block`.
+    // (true, true) silently does nothing once the OSR holds 32 bits: the second pull is
+    // then skipped, the threshold keeps the start pulse's 18000, every bit reads as 0 and
+    // the payload comes back as zeros with a valid checksum.
     pio_sm_exec(s_pio, s_sm, pio_encode_pull(false, true));   // OSR = start pulse length
     pio_sm_exec(s_pio, s_sm, pio_encode_mov(pio_y, pio_osr)); // Y   = the same
-    // `mov y, osr` does not consume the OSR, and the program copies it into Y
-    // once per bit, so this second pull - of the threshold - covers all 40 bits.
+    // `mov y, osr` does not consume the OSR and the program repeats it per bit, so this
+    // second pull - the threshold - covers all 40 bits.
     pio_sm_exec(s_pio, s_sm, pio_encode_pull(false, true));
 
-    // Drive, with the output latch at 0: the line goes low and the 18 ms start
-    // pulse is under way the moment the state machine is let go. Both calls are
-    // for a halted state machine, which is the only moment they are allowed.
+    // Drive with the output latch at 0: the line goes low and the start pulse is under way
+    // as soon as the state machine is let go. Both calls need it halted, as it is here.
     pio_sm_set_pins_with_mask(s_pio, s_sm, 0, 1u << s_pin);
     pio_sm_set_consecutive_pindirs(s_pio, s_sm, s_pin, 1, true);
     pio_sm_set_enabled(s_pio, s_sm, true);
@@ -168,10 +151,8 @@ dht11_status_t dht11_read(dht11_reading_t *reading) {
     uint8_t data[PAYLOAD_SIZE];
     absolute_time_t deadline = make_timeout_time_us(RESPONSE_TIMEOUT_US);
 
-    // Normally this loop finds all five words already there, because the caller
-    // started the measurement a while ago and used the time for something else.
-    // It is a plain busy wait - 25 ms of Wi-Fi polling is what the DS18B20
-    // conversion window is for.
+    // Usually all five words are already here, because the caller started this a while
+    // ago. A plain busy wait - the DS18B20's conversion window is what covers it.
     for (size_t i = 0; i < PAYLOAD_SIZE; i++) {
         while (pio_sm_is_rx_fifo_empty(s_pio, s_sm)) {
             if (time_reached(deadline)) {
@@ -192,11 +173,9 @@ dht11_status_t dht11_read(dht11_reading_t *reading) {
         return DHT11_CHECKSUM_ERROR;
     }
 
-    // Three payloads that are not measurements even though the checksum adds up:
-    // all zeros (a sensor that answers but cannot drive the line - and 0+0+0+0
-    // equals 0, so the checksum by itself cannot catch it), a humidity above
-    // saturation, and the temperature sign bit set, which a sensor that measures
-    // from 0 degC up has no business reporting.
+    // Three payloads that are not measurements despite a valid checksum: all zeros (and
+    // 0+0+0+0 is 0, so the checksum cannot catch that one), humidity above saturation,
+    // and a sign bit set on a sensor that measures from 0 degC up.
     if (!(data[0] | data[1] | data[2] | data[3]) || data[0] > 100u ||
         (data[3] & 0x80u)) {
         return DHT11_OUT_OF_RANGE;
