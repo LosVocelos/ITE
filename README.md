@@ -10,24 +10,23 @@ teplota) a BH1750 (osvětlení). Jednou za periodu vytiskne jednu JSON zprávu a
 
 ```mermaid
 flowchart TD
-    A["start"] --> B["wifi_connect()<br/>skan → připojení → adresa z DHCP"]
+    A["start"] --> B["wifi_connect()<br/>sken → připojení"]
     B --> C["sntp_init()"]
-    C --> D{"hodiny nastaveny?<br/>čeká se max NTP_FIRST_SYNC_WAIT_MS"}
+    C --> D{"hodiny nastaveny?  čeká se max NTP_FIRST_SYNC_WAIT_MS"}
     D -->|"ne (bez timestampu)"| E["kolo měření"]
     D -->|ano| E
-    E --> F["start všech tří sensorů<br/>DHT11 ~25 ms, BH1750 ~120 ms, DS18B20 750 ms"]
-    F --> G["čekání DS18B20_CONVERT_MS<br/>přes wifi_poll(), ne sleep"]
-    G --> H["sebrat naměřené hodnoty<br/>není čteno → klíč ve zprávě chybí"]
-    H --> I["telemetry_format() → jeden JSON"]
-    I --> J["puts() na konzoli"]
+    E --> F["start sensorů<br/>DHT11 ~25 ms, BH1750 ~120 ms, DS18B20 ~750 ms"]
+    F --> G["čekání DS18B20_CONVERT_MS<br/>přes wifi_poll()"]
+    G --> H["sebrat naměřené hodnoty<br/>nepřečteno → klíč ve zprávě chybí"]
+    H --> J["telemetry_format() → JSON"]
     J --> K["mqtt_out_publish()"]
     K --> L{"spojení s brokerem?"}
     L -->|ano| M["publish, QoS 0, bez retainu"]
     L -->|ne| N["zahájit připojení<br/>a podržet tu nejnovější zprávu"]
-    N -.->|"až dorazí CONNACK při pollu"| M
+    N -.->|"CONNACK"| M
     M --> O["bliknutí LED"]
     N --> O
-    O --> P["čekat do wakeup + REPORT_PERIOD_MS"]
+    O --> P["čekat do wakeup<br/>přes wifi_poll()"]
     P --> E
 ```
 

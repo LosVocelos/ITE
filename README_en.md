@@ -11,24 +11,23 @@ NTP-set clock up in between.
 
 ```mermaid
 flowchart TD
-    A["start"] --> B["wifi_connect()<br/>scan → join → DHCP address"]
+    A["start"] --> B["wifi_connect()<br/>scan → join"]
     B --> C["sntp_init()"]
-    C --> D{"clock set?<br/>waited for up to NTP_FIRST_SYNC_WAIT_MS"}
+    C --> D{"clock set?  waiting max NTP_FIRST_SYNC_WAIT_MS"}
     D -->|"no (no timestamp)"| E["measurement round"]
     D -->|yes| E
-    E --> F["start all three sensors<br/>DHT11 ~25 ms, BH1750 ~120 ms, DS18B20 750 ms"]
-    F --> G["wait DS18B20_CONVERT_MS<br/>through wifi_poll(), not sleep"]
+    E --> F["start sensors<br/>DHT11 ~25 ms, BH1750 ~120 ms, DS18B20 ~750 ms"]
+    F --> G["wait DS18B20_CONVERT_MS<br/>through wifi_poll()"]
     G --> H["collect the readings<br/>nothing read → that key is left out"]
-    H --> I["telemetry_format() → one JSON"]
-    I --> J["puts() on the console"]
+    H --> J["telemetry_format() → JSON"]
     J --> K["mqtt_out_publish()"]
     K --> L{"connected to the broker?"}
     L -->|yes| M["publish, QoS 0, no retain"]
     L -->|no| N["start connecting<br/>and hold the newest message"]
-    N -.->|"when CONNACK arrives during a poll"| M
+    N -.->|"CONNACK"| M
     M --> O["blink the LEDs"]
     N --> O
-    O --> P["wait for wakeup + REPORT_PERIOD_MS"]
+    O --> P["wait for wakeup<br/>through wifi_poll()"]
     P --> E
 ```
 
