@@ -7,6 +7,8 @@ přes NTP.
 
 *(Anglicky: [README.en.md](README.en.md))*
 
+Druhá část systému (web application and Aimtec API calls) je v odděleném github repozitáři: [Oggy000/ITE_WebMonitor](https://github.com/Oggy000/ITE_WebMonitor)
+
 ## Jak to funguje
 
 ```mermaid

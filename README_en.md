@@ -7,6 +7,8 @@ NTP-set clock up in between.
 
 *(Česky: [README.md](README.md))*
 
+The second part of the system (web application and Aimtec API calls) is in a seperate github repository: [Oggy000/ITE_WebMonitor](https://github.com/Oggy000/ITE_WebMonitor)
+
 ## How it runs
 
 ```mermaid
