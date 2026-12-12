@@ -26,7 +26,7 @@ flowchart TD
     N -.->|"CONNACK"| M
     M --> O["bliknutí LED"]
     N --> O
-    O --> P["čekat do wakeup<br/>přes wifi_poll()"]
+    O --> P["čekat do wakeup<br/>přes wifi_poll()"]
     P --> E
 ```
 
