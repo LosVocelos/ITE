@@ -11,14 +11,14 @@ NTP-set clock up in between.
 
 ```mermaid
 flowchart TD
-    A["start"] --> B["wifi_connect()<br/> → join"]
+    A["start"] --> B["wifi_connect()<br/>scan → join"]
     B --> C["sntp_init()"]
-    C --> D{"clock set?  waiting max NTP_FIRST_SYNC_WAIT_MS"}
+    C --> D{"clock set? waiting max NTP_FIRST_SYNC_WAIT_MS"}
     D -->|"no (no timestamp)"| E["measurement round"]
     D -->|yes| E
-    E --> F["start sensors<br/>DHT11 ~25ms, BH1750 ~120ms, DS18B20 ~750ms"]
+    E --> F["start sensors<br/>DHT11 ~25ms, BH1750 ~120ms, DS18B20 ~750ms"]
     F --> G["wait DS18B20_CONVERT_MS<br/>through wifi_poll()"]
-    G --> H["collect the readings<br/>nothing read → that key is left out"]
+    G --> H["collect the readings<br/>nothing read → that key is left out"]
     H --> J["telemetry_format() → JSON"]
     J --> K["mqtt_out_publish()"]
     K --> L{"connected to the broker?"}
@@ -27,7 +27,7 @@ flowchart TD
     N -.->|"CONNACK"| M
     M --> O["blink the LEDs"]
     N --> O
-    O --> P["wait for wakeup<br/>through wifi_poll()"]
+    O --> P["wait for wakeup<br/>through wifi_poll()"]
     P --> E
 ```
 
@@ -51,8 +51,7 @@ tools/piotrace.py   runs a .pio file on a tiny interpreter to check timings
 ```
 
 Each folder owns its sources through its own `CMakeLists.txt` and joins the executable
-by one `add_subdirectory()` line. To add a sensor, copy `ds18b20/`, rename, add that
-line.
+by one `add_subdirectory()` line. To add a sensor, copy `ds18b20/`, rename, add `add_subdirectory()` to the main `CMakeLists.txt`.
 
 ## Build
 
@@ -62,9 +61,7 @@ cmake -S . -B build -DPICO_BOARD=pico2_w
 cmake --build build
 ```
 
-`build/pico2w_sensors_blue.uf2` is the image to copy onto the board. Nothing compiles
-without that credentials file, which is the point: secrets are the part of the
-configuration every clone has to supply itself.
+`build/pico2w_sensors_blue.uf2` is the image to copy onto the board.
 
 ## One message per period
 
@@ -78,10 +75,7 @@ console and the broker. QoS 0, no retain. Rules that are deliberate:
 - **A value with no reading behind it is left out rather than sent as `0`**, so a
   missing key always means "no reading". A reading that goes bad is dropped again, so a
   message cannot carry the temperature of a sensor unplugged a minute ago.
-- **The DS18B20 is the thermometer, the DHT11 is the fallback** - the BH1750FVI is a
-  photodiode with a state machine on the side and has no temperature to give, no
-  register and no command. The DHT11 is good to +-2 °C against the DS18B20's +-0.5 °C,
-  so mark the fallback in whatever reads these messages if that difference matters.
+- **The DS18B20 is the thermometer, the DHT11 is the fallback** - The DHT11 is good to +-2 °C against the DS18B20's +-0.5 °C.
 - **Two decimals of temperature, one of humidity, whole lux**, all in
   `telemetry/telemetry.c` and nowhere else.
 - **The timestamp is UTC with microseconds and no offset.** `setenv("TZ", ...)` in
@@ -91,63 +85,50 @@ console and the broker. QoS 0, no retain. Rules that are deliberate:
   start, so a round that is sometimes slower does not push the schedule along. The
   timer is a deadline checked in the loop, not an `add_repeat_alarm()` callback -
   alarms run in interrupt context and assembling a message means three buses, a mutex
-  and a socket.
+  and a socket (takes too much time to run in an interrupt).
 
 ## Things that bit us
 
-- **`pico_cyw43_arch_lwip_poll` has no thread.** Nothing in lwIP or the CYW43 driver
-  moves unless something calls `cyw43_arch_poll()`, so every wait in this project is a
-  loop of `cyw43_arch_wait_for_work_until()` plus polling - a `sleep_ms()` where a scan
-  is being waited for stops the scan dead. The 1-Wire driver gets the same treatment via
-  `onewire_set_idle_hook(wifi_poll)`, which only ever runs between time slots.
-- **Bit-banging these sensors loses to the Wi-Fi driver.** CYW43 runs its SDIO transfers
-  with interrupts disabled for tens of microseconds at a time - long enough to stretch a
-  1-Wire slot or a DHT11 pulse measurement - so both waveforms are in PIO.
-  `CYW43_PIO_CLOCK_DIV_INT=3` and `wifi/include/lwipopts.h` are what got the Wi-Fi side
-  running here, and both have to be visible to the SDK sources, which are compiled into
-  the executable. Of the two PIO blocks' 64 words: CYW43 7, 1-Wire 12, DHT11 17.
-- **`MEMP_NUM_SYS_TIMEOUT` has to count the applications.** lwIP's formula counts only
-  the stack's own timers; SNTP takes one and MQTT one per client, armed when the TCP
-  connection opens - and running out asserts instead of returning an error, which
-  stopped the board at the first publish. See `wifi/include/lwipopts.h`.
-- **The scan callback copies the SSID before using it.** It is a bare 32-byte field with
-  a separate length and no promise of a terminating zero, so it goes into neither
-  `printf` nor `strcmp` as it is; the pico-examples scan this is based on does exactly
-  that and only looks fine while the names are short.
-- **A dual-band access point appears twice in the scan**, once per band. The first
-  matching line wins, so preference is the order the networks are written in
+- **lwIP has no thread here.** `pico_cyw43_arch_lwip_poll` moves the stack and the radio
+  driver only while `cyw43_arch_poll()` is being called, so every wait is a loop of
+  `cyw43_arch_wait_for_work_until()` plus polling - a `sleep_ms()` where a scan is waited
+  for stops that very scan. The 1-Wire driver polls through `onewire_set_idle_hook()`,
+  between slots only.
+- **The waveforms are in PIO, not bit-banged.** CYW43 holds its SDIO transfers with
+  interrupts disabled for tens of microseconds at a time, which is enough to stretch a
+  1-Wire slot or a DHT11 pulse measurement. `CYW43_PIO_CLOCK_DIV_INT=3` and
+  `wifi/include/lwipopts.h` are what made Wi-Fi work on this board; leave them alone.
+- **`MEMP_NUM_SYS_TIMEOUT` has to count the applications.** lwIP's formula counts only the
+  stack's own timers; SNTP takes one and MQTT one per client. When the pool empties lwIP
+  asserts instead of returning an error, which is why the board panicked at the first
+  publish.
+- **Two traps in the scan.** The SSID is 32 bytes with a separate length and no
+  terminating zero, so it has to be copied before `printf` or `strcmp` (the
+  pico-examples scan does not). A dual-band access point shows up twice, once per band -
+  the first match wins, so preference is just the order of the networks in
   `wifi_credentials.h`.
-- **The BH1750 in front of me does not do continuous mode.** The command was
-  acknowledged, one result appeared, and it repeated until the next reset, torch or no
-  torch - while Power on and Reset answered as they should. One one-shot conversion per
-  reading is therefore not a preference; it is also the mode with the lowest average
-  current.
-- **`0x0000` and `0xFFFF` mean "no measurement", not 0 lx and 54612 lx** - that is what
-  the register holds until a conversion writes something. A sensor in genuine darkness
-  therefore reports no measurement, an honest trade against a confident zero. Conversion
-  is `lux = raw / 1.2`, valid at the measurement time of 69 the chip comes up with.
-- **100 kHz on I2C, on purpose.** With only the Pico's internal ~50k pull-ups on the bus,
-  400 kHz rounds every bit the sensor sends as a one down to a zero: it then answers
-  every write and returns `0x0000` to every read, which looks exactly like a sensor that
-  never converts.
-- **The DS18B20's 750 ms and the BH1750's 120 ms are waited out, not polled.** A
-  VDD-powered DS18B20 shows nothing on the bus while it converts - the completion
-  signalling in the datasheet is parasite-power only - and the BH1750 has no status
-  register to ask. The DHT11 does answer while working and its read polls. All three are
-  started together, so the round costs the slowest sensor rather than the sum.
-- **A DHT11 that answers but cannot drive the line sends forty zeroes, and their
-  checksum is trivially correct.** `DHT11_OUT_OF_RANGE` is what stops 0 % and 0 °C from
-  looking like a reading. It also must not be asked more often than about once a second,
-  and wants a second of warm-up.
-- **MQTT never blocks the sample loop.** With no connection the newest message is kept
-  and sent when the CONNACK lands; retries come from the next message rather than a loop
-  of its own. The client id carries the RP2350's serial number because a broker answers a
-  repeated id by dropping whoever had it first - two boards with this firmware would take
-  turns being connected. A packet has to fit lwIP's 256-byte output ring whole - 206 bytes
-  today - and a `_Static_assert` makes growing the topic or the message a compile error.
-- **Sensors need pull-ups and 3.3 V.** Modules carry 4.7k..10k; the Pico's internal
-  ~50k is enough for a short wire and not for a cable. The 1-Wire pin must never touch a
-  bus powered above 3.3 V.
+- **BH1750.** Every reading is asked for with the one-shot command - which is also
+  the mode with the lowest average current. `0x0000` and `0xFFFF` in the register mean "no
+  measurement", so a sensor in real darkness reports nothing rather than a confident zero.
+  The conversion is `lux = raw / 1.2`, valid at the measurement time of 69 it boots with.
+- **100 kHz on I2C is deliberate.** With only the Pico's internal ~50k pull-ups left on
+  the bus, 400 kHz turns every one the sensor sends into a zero: it acknowledges writes
+  and answers `0x0000`, indistinguishable from a sensor that never converts.
+- **Some waits cannot be polled.** A VDD-powered DS18B20 does nothing on the bus while it
+  converts (the completion signalling in the datasheet is parasite-power only) and the
+  BH1750 has no status register to ask. All three sensors are started together, so a round
+  takes as long as its slowest one.
+- **A DHT11 that cannot pull the line up sends forty zeroes** and their checksum is
+  valid - that is what `DHT11_OUT_OF_RANGE` is for. Ask it at most once a second, after a
+  second of warm-up.
+- **MQTT never waits.** With no connection the newest message is held until the CONNACK
+  arrives and the next message makes the next attempt. The client id carries the RP2350's
+  serial number because a broker drops the older client when an id is repeated - two
+  boards would fight over the session. A whole packet has to fit lwIP's 256-byte ring
+  buffer (206 bytes today), which a `_Static_assert` guards.
+- **Sensors want a pull-up and 3.3 V.** Modules carry 4.7k..10k; the Pico's internal ~50k
+  is enough for a short wire, not a cable. The 1-Wire pin must never sit on a bus powered
+  above 3.3 V.
 
 ## Detecting a missing sensor
 
@@ -176,7 +157,7 @@ outside edge stops at its first `jmp pin`.
 
 ## AI assistance
 
-Most of the code in this repository was written by an AI assistant (Qwen 3.8 flash next & Deepseek 4.1, hostovaní na českých serverech e-Infra.cz).
+Most of the code in this repository was written by an AI assistant (Qwen 3.8 flash next & Deepseek 4.1, hosted on the e-Infra.cz servers in Czechia).
 The generated code was read and reviewed as it came; its behaviour was verified on real hardware (sensor logging, messages received from the broker), and the technical claims in the comments and in this file were checked against the datasheets and against the pico-sdk and lwIP sources, which were read by hand.
 
 The research behind it is the author's own: reading the datasheets, finding out what the sensors actually do, measuring on the board, and proving the setup first with a working Python client against the broker.
